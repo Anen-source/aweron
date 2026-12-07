@@ -23,7 +23,7 @@ async function pipe(u8,Ctor,kind){const st=new Ctor(kind),w=st.writable.getWrite
 const gz=u8=>pipe(u8,CompressionStream,'gzip'),gunz=u8=>pipe(u8,DecompressionStream,'gzip');
 async function seal(key,obj){const iv=rnd(12),ct=new Uint8Array(await S().encrypt({name:'AES-GCM',iv},await aes(keyOf(key),['encrypt']),await gz(te.encode(JSON.stringify(obj)))));return{iv:toB64(iv),ct:toB64(ct)}}
 async function unseal(key,o){return JSON.parse(td.decode(await gunz(new Uint8Array(await S().decrypt({name:'AES-GCM',iv:fromB64(o.iv)},await aes(keyOf(key),['decrypt']),fromB64(o.ct))))))}
-async function wrap(pw,raw,iter,role){const salt=rnd(16),iv=rnd(12),w=new Uint8Array(await S().encrypt({name:'AES-GCM',iv},await aes(await pbk(pw,salt,iter),['encrypt']),raw));return{role,salt:toB64(salt),iv:toB64(iv),w:toB64(w)}}
+async function wrap(pw,raw,iter,role,keepSalt){const salt=keepSalt?fromB64(keepSalt):rnd(16),iv=rnd(12),w=new Uint8Array(await S().encrypt({name:'AES-GCM',iv},await aes(await pbk(pw,salt,iter),['encrypt']),raw));return{role,salt:toB64(salt),iv:toB64(iv),w:toB64(w)}}
 async function unwrap(pw,slot,iter){return new Uint8Array(await S().decrypt({name:'AES-GCM',iv:fromB64(slot.iv)},await aes(await pbk(pw,fromB64(slot.salt),iter),['decrypt']),fromB64(slot.w)))}
 async function uid(name){const h=new Uint8Array(await S().digest('SHA-256',te.encode('u:'+name.toLowerCase().trim())));return [...h.slice(0,8)].map(x=>x.toString(16).padStart(2,'0')).join('')}
 const newKey=()=>toB64(rnd(32));
@@ -41,7 +41,7 @@ async function sealBooks(cfg,story,only){const out={};for(const base of cfg.meta
   const card={id:b.id,title:b.title,series:b.series||'',number:b.number||0,tagline:b.tagline||'',author:b.author||'',description:b.description||'',cover:b.coverUrl,thumb:b.thumbUrl,ids:chs.map(c=>c.id),count:chs.length,words:chs.reduce((n,c)=>n+(c.words||0),0)};
   out[b.id]={card:await seal(cfg.keys.books[b.id].c,card),text:await seal(cfg.keys.books[b.id].t,{chapters:chs.map(c=>({id:c.id,part:c.part,title:c.title,text:c.text,words:c.words}))})}}return out}
 const sealApp=(cfg,html)=>seal(cfg.keys.app,{html,welcome:(cfg.settings||{}).welcome||'',endNote:(cfg.settings||{}).endNote||''});
-/* Saved sign-in (readers only): a non-extractable key derived from the password, kept in IndexedDB. The password itself is never stored. */
+/* Saved sign-in (readers and the admin, by choice): a non-extractable key derived from the password, kept in IndexedDB. The password itself is never stored. */
 const vdb=()=>new Promise((ok,no)=>{const r=indexedDB.open('aw-vault',1);r.onupgradeneeded=()=>r.result.createObjectStore('v');r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error)});
 const vault={async get(){try{const d=await vdb();return await new Promise(ok=>{const q=d.transaction('v').objectStore('v').get('me');q.onsuccess=()=>ok(q.result||null);q.onerror=()=>ok(null)})}catch(_){return null}},
  async put(v){try{const d=await vdb();await new Promise((ok,no)=>{const t=d.transaction('v','readwrite');t.objectStore('v').put(v,'me');t.oncomplete=ok;t.onerror=()=>no(t.error)});return true}catch(_){return false}},
@@ -49,8 +49,8 @@ const vault={async get(){try{const d=await vdb();return await new Promise(ok=>{c
 const slotKey=async(pw,slot,iter)=>aes(await pbk(pw,fromB64(slot.salt),iter),['decrypt']);
 const unwrapKey=async(key,slot)=>new Uint8Array(await S().decrypt({name:'AES-GCM',iv:fromB64(slot.iv)},key,fromB64(slot.w)));
 const sealAdmin=(key,payload)=>seal(key,payload);
-const makeSlot=(u,cfg,iter)=>uid(u.name).then(async id=>[id,await wrap(u.password,te.encode(JSON.stringify(keyringFor(u,cfg))),iter,'reader')]);
-async function makeSlots(cfg,adminKey,adminPw,iter,progress){const slots={admin:await wrap(adminPw,keyOf(adminKey),iter,'admin')};let i=0;for(const u of cfg.users){progress&&progress(++i,cfg.users.length);const[id,s]=await makeSlot(u,cfg,iter);slots[id]=s}return slots}
+const makeSlot=(u,cfg,iter,prev)=>uid(u.name).then(async id=>[id,await wrap(u.password,te.encode(JSON.stringify(keyringFor(u,cfg))),iter,'reader',prev&&prev[id]&&prev[id].salt)]);
+async function makeSlots(cfg,adminKey,adminPw,iter,progress,prev){const slots={admin:adminPw?await wrap(adminPw,keyOf(adminKey),iter,'admin',prev&&prev.admin&&prev.admin.salt):prev.admin};let i=0;for(const u of cfg.users){progress&&progress(++i,cfg.users.length);const[id,s]=await makeSlot(u,cfg,iter,prev);slots[id]=s}return slots}
 g.AWCORE={vault,slotKey,unwrapKey,seal,unseal,wrap,unwrap,uid,toB64,fromB64,newKey,ensureKeys,rotateKeys,bookOf,audience,chaptersOf,visible,can,keyringFor,sealBooks,sealApp,sealAdmin,makeSlot,makeSlots,te,td};
 })(typeof globalThis!=='undefined'?globalThis:window);
 </script>
@@ -350,7 +350,7 @@ async function open_(d,name,slot,raw,pw,key,keep,id){
   if(slot.role==='admin'){const p=await AWCORE.unseal(raw,d.admin);window.AW={role:'admin',view:'admin',name:name.trim(),pw,d,p,roleKey:raw,loadedAdminCt:d.admin.ct};(0,eval)(p.story);html=p.html}
   else{const ring=JSON.parse(AWCORE.td.decode(raw)),app=await AWCORE.unseal(ring.a,d.app);window.AW={role:'reader',view:'reader',name:name.trim(),d,keys:ring,app};html=app.html}
   ls.del('aw');   // older versions kept the password here in plain text
-  if(keep&&slot.role==='reader'&&key){AW_USER.kept=await AWCORE.vault.put({n:name.trim(),k:key})}
+  if(keep&&key){AW_USER.kept=await AWCORE.vault.put({n:name.trim(),k:key})}
   else if(!keep)await AWCORE.vault.del();
   document.open();document.write(html);document.close();
 }
@@ -364,7 +364,7 @@ async function unlock(name,pw,keep){
 // Signing in again with the saved key (no password involved). Returns false when it no longer opens anything.
 async function resume(){
   const v=await AWCORE.vault.get();if(!v||!v.k)return false;
-  try{const d=await pre,id=await AWCORE.uid(v.n),slot=d.slots[id];if(!slot||slot.role!=='reader')throw 0;
+  try{const d=await pre,id=v.n.trim().toLowerCase()==='admin-anurag'?'admin':await AWCORE.uid(v.n),slot=d.slots[id];if(!slot)throw 0;
     const raw=await AWCORE.unwrapKey(v.k,slot);await open_(d,v.n,slot,raw,null,v.k,true,id);return true}
   catch(_){await AWCORE.vault.del();$('nm').value=v.n||'';return 'expired'}
 }
@@ -379,6 +379,6 @@ const inv=location.hash.match(/^#in=([\w-]+)$/);let linked=false;
 if(inv){try{const c=JSON.parse(decodeURIComponent(escape(atob(inv[1].replace(/-/g,'+').replace(/_/g,'/')))));$('nm').value=c.n||'';pwi.value=c.p||'';linked=!!pwi.value}catch(_){}history.replaceState(null,'',location.pathname+location.search);if(linked)f.requestSubmit()}
 const old=linked?null:ls.get('aw');
 // Older versions saved the name and password in plain text. Use it once to sign in, then it is removed and replaced by a saved key.
-if(old){let c;try{c=JSON.parse(old)}catch(_){c=null}if(!c||typeof c!=='object')c={n:'',p:old};ls.del('aw');$('nm').value=c.n||(c.p?'Admin-Anurag':'');pwi.value=c.p||'';$('keep').checked=($('nm').value.trim().toLowerCase()!=='admin-anurag');if(pwi.value)f.requestSubmit()}
+if(old){let c;try{c=JSON.parse(old)}catch(_){c=null}if(!c||typeof c!=='object')c={n:'',p:old};ls.del('aw');$('nm').value=c.n||(c.p?'Admin-Anurag':'');pwi.value=c.p||'';$('keep').checked=true;if(pwi.value)f.requestSubmit()}
 else if(!linked)resume().then(r=>{if(r==='expired'){err.textContent='Please sign in again. Your saved sign-in is no longer valid.'}});
 </script></body></html>
