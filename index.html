@@ -10,8 +10,10 @@
 
 <script>
 /* AWCORE: one implementation of the encryption and library rules, used by build.mjs (Node) and by the pages (browser).
-   Site format v3: { v, iter, app, admin, books:{id:{card,text}}, slots:{id:{role,salt,iv,w}} }
-   - Each book has two keys: c (its card: title, cover, chapter ids) and t (its text). A reader's slot wraps a keyring {a, c:{}, t:{}}.
+   Site format v3: { v, iter, app, admin, books:{id:{card,chs:{chapterId:sealed}}}, slots:{id:{role,salt,iv,w}} }
+   - Each book has a card key c (title, cover, chapter ids) and one key per chapter (ch), so a reader can be given only some chapters.
+     ids is the order of the chapters open to readers. A reader's slot wraps a keyring {a, c:{bookId:key}, t:{bookId:{chapterId:key}}}.
+   - Per-reader chapter limit: u.limits = {bookId: n} gives that reader the first n open chapters of the book. No entry means all of them.
    - Book audience: everyone (all readers), invited (only readers ticked), soon (everyone sees a Coming soon card, nobody reads), hidden (writer only). */
 (function(g){
 const te=new TextEncoder(),td=new TextDecoder(),S=()=>g.crypto.subtle,rnd=n=>g.crypto.getRandomValues(new Uint8Array(n));
@@ -25,9 +27,9 @@ async function seal(key,obj){const iv=rnd(12),ct=new Uint8Array(await S().encryp
 async function unseal(key,o){return JSON.parse(td.decode(await gunz(new Uint8Array(await S().decrypt({name:'AES-GCM',iv:fromB64(o.iv)},await aes(keyOf(key),['decrypt']),fromB64(o.ct))))))}
 async function wrap(pw,raw,iter,role,keepSalt){const salt=keepSalt?fromB64(keepSalt):rnd(16),iv=rnd(12),w=new Uint8Array(await S().encrypt({name:'AES-GCM',iv},await aes(await pbk(pw,salt,iter),['encrypt']),raw));return{role,salt:toB64(salt),iv:toB64(iv),w:toB64(w)}}
 async function unwrap(pw,slot,iter){return new Uint8Array(await S().decrypt({name:'AES-GCM',iv:fromB64(slot.iv)},await aes(await pbk(pw,fromB64(slot.salt),iter),['decrypt']),fromB64(slot.w)))}
-async function uid(name){const h=new Uint8Array(await S().digest('SHA-256',te.encode('u:'+name.toLowerCase().trim())));return [...h.slice(0,8)].map(x=>x.toString(16).padStart(2,'0')).join('')}
+async function uid(name){const h=new Uint8Array(await S().digest('SHA-256',te.encode('u:'+name.toLowerCase().trim().replace(/\s+/g,' '))));return [...h.slice(0,8)].map(x=>x.toString(16).padStart(2,'0')).join('')}
 const newKey=()=>toB64(rnd(32));
-function ensureKeys(cfg){cfg.keys=cfg.keys||{};cfg.keys.app=cfg.keys.app||newKey();cfg.keys.books=cfg.keys.books||{};for(const b of cfg.meta.books)cfg.keys.books[b.id]=cfg.keys.books[b.id]||{c:newKey(),t:newKey()}}
+function ensureKeys(cfg){cfg.keys=cfg.keys||{};cfg.keys.app=cfg.keys.app||newKey();cfg.keys.books=cfg.keys.books||{};for(const b of cfg.meta.books){const k=cfg.keys.books[b.id]=cfg.keys.books[b.id]||{c:newKey()};k.ch=k.ch||{};k.ids=k.ids||[];delete k.t}}
 function rotateKeys(cfg){cfg.keys={app:newKey(),books:{}};ensureKeys(cfg)}
 /* ---- books ---- */
 const over=(cfg,id)=>((cfg.settings||{}).books||{})[id]||{};
@@ -36,10 +38,13 @@ const audience=(cfg,b)=>over(cfg,b.id).audience||(b.id===cfg.meta.defaultBook?'e
 const chaptersOf=(story,cfg,b)=>story.chapters.filter(c=>(c.book||cfg.meta.defaultBook)===b.id);
 const visible=(c,cfg)=>{const v=((cfg.settings||{}).chapters||{})[c.id];return v==='show'?true:v==='hide'?false:!/^New/.test(c.status)};
 function can(u,b,cfg){const a=audience(cfg,b);return a==='everyone'?'read':a==='invited'?((u.books||[]).includes(b.id)?'read':null):a==='soon'?'card':null}
-function keyringFor(u,cfg){const r={a:cfg.keys.app,c:{},t:{}};for(const b of cfg.meta.books){const l=can(u,b,cfg);if(l){r.c[b.id]=cfg.keys.books[b.id].c;if(l==='read')r.t[b.id]=cfg.keys.books[b.id].t}}return r}
+const limitOf=(u,id)=>{const n=(u.limits||{})[id];return Number.isInteger(n)&&n>=0?n:null};
+function keyringFor(u,cfg){const r={a:cfg.keys.app,c:{},t:{}};for(const b of cfg.meta.books){const l=can(u,b,cfg),k=cfg.keys.books[b.id];if(l){r.c[b.id]=k.c;if(l==='read'){const n=limitOf(u,b.id),ids=n==null?k.ids:k.ids.slice(0,n);r.t[b.id]={};for(const id of ids)r.t[b.id][id]=k.ch[id]}}}return r}
 async function sealBooks(cfg,story,only){const out={};for(const base of cfg.meta.books){if(only&&!only.includes(base.id))continue;const b=bookOf(cfg,base),chs=chaptersOf(story,cfg,b).filter(c=>visible(c,cfg));
   const card={id:b.id,title:b.title,series:b.series||'',number:b.number||0,tagline:b.tagline||'',author:b.author||'',description:b.description||'',cover:b.coverUrl,thumb:b.thumbUrl,ids:chs.map(c=>c.id),count:chs.length,words:chs.reduce((n,c)=>n+(c.words||0),0)};
-  out[b.id]={card:await seal(cfg.keys.books[b.id].c,card),text:await seal(cfg.keys.books[b.id].t,{chapters:chs.map(c=>({id:c.id,part:c.part,title:c.title,text:c.text,words:c.words}))})}}return out}
+  const k=cfg.keys.books[b.id];k.ch=k.ch||{};for(const c of chs)k.ch[c.id]=k.ch[c.id]||newKey();k.ids=chs.map(c=>c.id);
+  const sealed={};await Promise.all(chs.map(async c=>{sealed[c.id]=await seal(k.ch[c.id],{id:c.id,part:c.part,title:c.title,text:c.text,words:c.words})}));
+  out[b.id]={card:await seal(k.c,card),chs:sealed}}return out}
 const sealApp=(cfg,html)=>seal(cfg.keys.app,{html,welcome:(cfg.settings||{}).welcome||'',endNote:(cfg.settings||{}).endNote||''});
 /* Saved sign-in (readers and the admin, by choice): a non-extractable key derived from the password, kept in IndexedDB. The password itself is never stored. */
 const vdb=()=>new Promise((ok,no)=>{const r=indexedDB.open('aw-vault',1);r.onupgradeneeded=()=>r.result.createObjectStore('v');r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error)});
@@ -51,7 +56,7 @@ const unwrapKey=async(key,slot)=>new Uint8Array(await S().decrypt({name:'AES-GCM
 const sealAdmin=(key,payload)=>seal(key,payload);
 const makeSlot=(u,cfg,iter,prev)=>uid(u.name).then(async id=>[id,await wrap(u.password,te.encode(JSON.stringify(keyringFor(u,cfg))),iter,'reader',prev&&prev[id]&&prev[id].salt)]);
 async function makeSlots(cfg,adminKey,adminPw,iter,progress,prev){const slots={admin:adminPw?await wrap(adminPw,keyOf(adminKey),iter,'admin',prev&&prev.admin&&prev.admin.salt):prev.admin};let i=0;for(const u of cfg.users){progress&&progress(++i,cfg.users.length);const[id,s]=await makeSlot(u,cfg,iter,prev);slots[id]=s}return slots}
-g.AWCORE={vault,slotKey,unwrapKey,seal,unseal,wrap,unwrap,uid,toB64,fromB64,newKey,ensureKeys,rotateKeys,bookOf,audience,chaptersOf,visible,can,keyringFor,sealBooks,sealApp,sealAdmin,makeSlot,makeSlots,te,td};
+g.AWCORE={vault,slotKey,unwrapKey,seal,unseal,wrap,unwrap,uid,toB64,fromB64,newKey,ensureKeys,rotateKeys,bookOf,audience,chaptersOf,visible,can,limitOf,keyringFor,sealBooks,sealApp,sealAdmin,makeSlot,makeSlots,te,td};
 })(typeof globalThis!=='undefined'?globalThis:window);
 </script>
 <script defer>
@@ -344,7 +349,7 @@ input:focus{outline:0;border-color:var(--ink);box-shadow:0 0 0 4px rgba(29,32,48
 </div>
 <script>
 // Start downloading while the password is being typed
-const pre=fetch('site.enc.json').then(r=>r.json());pre.catch(()=>{});
+const pre=fetch('site.enc.json?t='+Date.now(),{cache:'no-store'}).then(r=>{if(!r.ok)throw new Error('load');return r.json()});pre.catch(()=>{});   // never a cached copy: Pages caches for 10 minutes, which hid newly added readers
 async function open_(d,name,slot,raw,pw,key,keep,id){
   window.AW_USER={name:name.trim(),role:slot.role,k:key,kept:false};let html;
   if(slot.role==='admin'){const p=await AWCORE.unseal(raw,d.admin);window.AW={role:'admin',view:'admin',name:name.trim(),pw,d,p,roleKey:raw,loadedAdminCt:d.admin.ct};(0,eval)(p.story);html=p.html}
