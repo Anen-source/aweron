@@ -12,8 +12,11 @@
 /* AWCORE: one implementation of the encryption and library rules, used by build.mjs (Node) and by the pages (browser).
    Site format v3: { v, iter, app, admin, books:{id:{card,chs:{chapterId:sealed}}}, slots:{id:{role,salt,iv,w}} }
    - Each book has a card key c (title, cover, chapter ids) and one key per chapter (ch), so a reader can be given only some chapters.
-     ids is the order of the chapters open to readers. A reader's slot wraps a keyring {a, c:{bookId:key}, t:{bookId:{chapterId:key}}}.
-   - Per-reader chapter limit: u.limits = {bookId: n} gives that reader the first n open chapters of the book. No entry means all of them.
+     ids: the chapters sealed into the site, in book order (every open chapter, plus any hidden one picked for some reader); open: the open ones.
+     A reader's slot wraps a keyring {a, c:{bookId:key}, t:{bookId:{chapterId:key}}, m:{bookId:1 when some open chapter is withheld}}.
+   - Per-reader chapters: u.access = {bookId: {auto, chs}}. auto: every open chapter, now and as more open. chs: chapters picked by hand,
+     open or hidden. No entry means {auto:true, chs:[]}. (u.limits = {bookId: n}, the first n open chapters, is the older form and still read.)
+   - Card: title, cover, count of open chapters. Chapter ids are not on the card, so a reader learns only the chapters in their own keyring.
    - Book audience: everyone (all readers), invited (only readers ticked), soon (everyone sees a Coming soon card, nobody reads), hidden (writer only). */
 (function(g){
 const te=new TextEncoder(),td=new TextDecoder(),S=()=>g.crypto.subtle,rnd=n=>g.crypto.getRandomValues(new Uint8Array(n));
@@ -38,11 +41,14 @@ const audience=(cfg,b)=>over(cfg,b.id).audience||(b.id===cfg.meta.defaultBook?'e
 const chaptersOf=(story,cfg,b)=>story.chapters.filter(c=>(c.book||cfg.meta.defaultBook)===b.id);
 const visible=(c,cfg)=>{const v=((cfg.settings||{}).chapters||{})[c.id];return v==='show'?true:v==='hide'?false:!/^New/.test(c.status)};
 function can(u,b,cfg){const a=audience(cfg,b);return a==='everyone'?'read':a==='invited'?((u.books||[]).includes(b.id)?'read':null):a==='soon'?'card':null}
-const limitOf=(u,id)=>{const n=(u.limits||{})[id];return Number.isInteger(n)&&n>=0?n:null};
-function keyringFor(u,cfg){const r={a:cfg.keys.app,c:{},t:{}};for(const b of cfg.meta.books){const l=can(u,b,cfg),k=cfg.keys.books[b.id];if(l){r.c[b.id]=k.c;if(l==='read'){const n=limitOf(u,b.id),ids=n==null?k.ids:k.ids.slice(0,n);r.t[b.id]={};for(const id of ids)r.t[b.id][id]=k.ch[id]}}}return r}
-async function sealBooks(cfg,story,only){const out={};for(const base of cfg.meta.books){if(only&&!only.includes(base.id))continue;const b=bookOf(cfg,base),chs=chaptersOf(story,cfg,b).filter(c=>visible(c,cfg));
-  const card={id:b.id,title:b.title,series:b.series||'',number:b.number||0,tagline:b.tagline||'',author:b.author||'',description:b.description||'',cover:b.coverUrl,thumb:b.thumbUrl,ids:chs.map(c=>c.id),count:chs.length,words:chs.reduce((n,c)=>n+(c.words||0),0)};
-  const k=cfg.keys.books[b.id];k.ch=k.ch||{};for(const c of chs)k.ch[c.id]=k.ch[c.id]||newKey();k.ids=chs.map(c=>c.id);
+function accessOf(u,id,k){const a=(u.access||{})[id];if(a)return {auto:!!a.auto,chs:(a.chs||[]).slice()};const n=(u.limits||{})[id];if(Number.isInteger(n)&&n>=0)return {auto:false,chs:((k&&k.open)||[]).slice(0,n)};return {auto:true,chs:[]}}
+function chaptersFor(u,id,k){const a=accessOf(u,id,k),open=new Set(k.open||[]),pick=new Set(a.chs);return (k.ids||[]).filter(c=>(a.auto&&open.has(c))||pick.has(c))}
+function keyringFor(u,cfg){const r={a:cfg.keys.app,c:{},t:{},m:{}};for(const b of cfg.meta.books){const l=can(u,b,cfg),k=cfg.keys.books[b.id];if(l){r.c[b.id]=k.c;if(l==='read'){const ids=chaptersFor(u,b.id,k);r.t[b.id]={};for(const id of ids)r.t[b.id][id]=k.ch[id];if((k.open||[]).some(id=>!ids.includes(id)))r.m[b.id]=1}}}return r}
+async function sealBooks(cfg,story,only){const out={};for(const base of cfg.meta.books){if(only&&!only.includes(base.id))continue;const b=bookOf(cfg,base),all=chaptersOf(story,cfg,b),open=all.filter(c=>visible(c,cfg));
+  const k=cfg.keys.books[b.id],picked=new Set();for(const u of cfg.users||[])for(const id of accessOf(u,b.id,{open:open.map(c=>c.id)}).chs)picked.add(id);
+  const chs=all.filter(c=>visible(c,cfg)||picked.has(c.id));   /* a hidden chapter goes into the site only when some reader was given it */
+  const card={id:b.id,title:b.title,series:b.series||'',number:b.number||0,tagline:b.tagline||'',author:b.author||'',description:b.description||'',cover:b.coverUrl,thumb:b.thumbUrl,count:open.length,words:open.reduce((n,c)=>n+(c.words||0),0)};
+  k.ch=k.ch||{};for(const c of chs)k.ch[c.id]=k.ch[c.id]||newKey();k.ids=chs.map(c=>c.id);k.open=open.map(c=>c.id);
   const sealed={};await Promise.all(chs.map(async c=>{sealed[c.id]=await seal(k.ch[c.id],{id:c.id,part:c.part,title:c.title,text:c.text,words:c.words})}));
   out[b.id]={card:await seal(k.c,card),chs:sealed}}return out}
 const sealApp=(cfg,html)=>seal(cfg.keys.app,{html,welcome:(cfg.settings||{}).welcome||'',endNote:(cfg.settings||{}).endNote||''});
@@ -56,7 +62,7 @@ const unwrapKey=async(key,slot)=>new Uint8Array(await S().decrypt({name:'AES-GCM
 const sealAdmin=(key,payload)=>seal(key,payload);
 const makeSlot=(u,cfg,iter,prev)=>uid(u.name).then(async id=>[id,await wrap(u.password,te.encode(JSON.stringify(keyringFor(u,cfg))),iter,'reader',prev&&prev[id]&&prev[id].salt)]);
 async function makeSlots(cfg,adminKey,adminPw,iter,progress,prev){const slots={admin:adminPw?await wrap(adminPw,keyOf(adminKey),iter,'admin',prev&&prev.admin&&prev.admin.salt):prev.admin};let i=0;for(const u of cfg.users){progress&&progress(++i,cfg.users.length);const[id,s]=await makeSlot(u,cfg,iter,prev);slots[id]=s}return slots}
-g.AWCORE={vault,slotKey,unwrapKey,seal,unseal,wrap,unwrap,uid,toB64,fromB64,newKey,ensureKeys,rotateKeys,bookOf,audience,chaptersOf,visible,can,limitOf,keyringFor,sealBooks,sealApp,sealAdmin,makeSlot,makeSlots,te,td};
+g.AWCORE={vault,slotKey,unwrapKey,seal,unseal,wrap,unwrap,uid,toB64,fromB64,newKey,ensureKeys,rotateKeys,bookOf,audience,chaptersOf,visible,can,accessOf,chaptersFor,keyringFor,sealBooks,sealApp,sealAdmin,makeSlot,makeSlots,te,td};
 })(typeof globalThis!=='undefined'?globalThis:window);
 </script>
 <script defer>
